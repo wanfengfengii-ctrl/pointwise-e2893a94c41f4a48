@@ -1,0 +1,6 @@
+{
+  "seed_id": "printroom-demo-v1",
+  "proof_id": "DEMO-P1",
+  "lot_id": "DEMO-LOT",
+  "sheet_ids": ["DEMO-S1", "DEMO-S2"]
+}
