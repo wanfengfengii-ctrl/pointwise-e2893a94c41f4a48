@@ -42,9 +42,11 @@ def require_row(cursor, entity, identifier):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, legacy_db=None, legacy_wire=None):
         self.path = Path(path)
         self.device_path = self.path.with_name(self.path.name + '.feed')
+        self.legacy_db = legacy_db
+        self.legacy_wire = legacy_wire
 
     @contextmanager
     def _transaction(self, path, write):
@@ -115,6 +117,15 @@ BUSINESS_SCHEMA = (
         sheet_id TEXT PRIMARY KEY REFERENCES sheets, booklet_id INTEGER NOT NULL REFERENCES booklets)''',
     '''CREATE TABLE IF NOT EXISTS handovers (
         shift_id TEXT PRIMARY KEY, lot_ids TEXT NOT NULL, lots TEXT NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS legacy_mounts (
+        clamp_id TEXT PRIMARY KEY, sheet_id TEXT NOT NULL UNIQUE)''',
+    '''CREATE TABLE IF NOT EXISTS legacy_press (
+        request_id TEXT PRIMARY KEY, sheet_id TEXT NOT NULL, page_id TEXT NOT NULL,
+        clamp_id TEXT NOT NULL, dispatch_id TEXT UNIQUE,
+        dispatch_state TEXT, cell TEXT NOT NULL,
+        read_id TEXT, impression_id INTEGER UNIQUE,
+        status TEXT NOT NULL, decision TEXT NOT NULL, released INTEGER NOT NULL DEFAULT 0)''',
+    'CREATE INDEX IF NOT EXISTS legacy_press_by_clamp ON legacy_press(clamp_id, request_id)',
     'CREATE TABLE IF NOT EXISTS demo_seeds (seed_id TEXT PRIMARY KEY)',
 )
 

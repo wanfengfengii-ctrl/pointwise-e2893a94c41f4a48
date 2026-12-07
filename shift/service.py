@@ -1,4 +1,5 @@
 import argparse
+import os
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -7,7 +8,10 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
+from feed.legacy import lookup as legacy_lookup, mount, print_on_clamp, receive, reconcile, release
+from feed.legacy_rig import LegacyRig, serve as serve_rig
 from feed.transport import apply_turn
 from feed.turns import lookup_turn, request_turn, settle_turn
 from finish.booklets import is_sheet_issued, issue_booklet
@@ -16,6 +20,7 @@ from layout.manuscripts import register_manuscript
 from layout.proofs import confirm_proof, create_proof
 from layout.revisions import revise_manuscript
 from press.merges import lookup_print, print_page
+from press.clamps import require_not_mounted
 from shift.handover import freeze_handover, read_handover
 from shift.rework import assign_replacement
 from shift.spoilage import spoil_sheet
@@ -26,8 +31,8 @@ from shift.worklots import list_lot_sheets, start_lot
 _MAX_BODY = 64 * 1024
 
 
-def initialize_store(path):
-    store = Store(path)
+def initialize_store(path, *, legacy_db=None, legacy_wire=None):
+    store = Store(path, legacy_db=legacy_db, legacy_wire=legacy_wire)
     for transaction, schema in ((store.business, BUSINESS_SCHEMA), (store.device, DEVICE_SCHEMA)):
         with transaction(write=True) as db:
             for statement in schema:
@@ -50,11 +55,11 @@ def load_demo(store):
     return {'status': 'seeded', 'lot_id': batch['lot_id']}
 
 
-def _fields(data, required, optional=(), arrays=()):
+def _fields(data, required, optional=(), arrays=(), flags=()):
     if not isinstance(data, dict) or set(required) - data.keys() or data.keys() - set(required) - set(optional):
         raise Problem('invalid_input', field='request_fields', required=list(required))
     for name, value in data.items():
-        if name not in arrays and name != 'reason':
+        if name not in arrays and name not in flags and name != 'reason':
             key(value, name)
     return data
 
@@ -63,14 +68,33 @@ def _turn_response(receipt):
     return {'status': 'pending' if receipt.pending else 'turned', **asdict(receipt)}
 
 
+def _not_on_clamp(store, sheet_id, action):
+    with store.business() as db:
+        require_not_mounted(db, sheet_id, action)
+
+
 def _snapshot(status, value):
     return {'status': status, **asdict(value)}
 
 
 def _post(store, path, data, before_impression):
     if path == '/print':
-        args = _fields(data, ('sheet_id', 'page_id', 'request_id'))
+        args = _fields(data, ('sheet_id', 'page_id', 'request_id'), ('clamp_id',))
+        if 'clamp_id' in args:
+            return print_on_clamp(store, **args)
+        _not_on_clamp(store, args['sheet_id'], 'print')
         return print_page(store, **args, before_impression=before_impression)
+    if path == '/legacy/mount':
+        return mount(store, **_fields(data, ('sheet_id',)))
+    if path == '/legacy/reconcile':
+        args = _fields(data, ('request_id',), ('settle_empty',), flags=('settle_empty',))
+        if 'settle_empty' in args and not isinstance(args['settle_empty'], bool):
+            raise Problem('invalid_input', field='settle_empty')
+        return reconcile(store, args['request_id'], args.get('settle_empty', False))
+    if path == '/legacy/release':
+        return release(store, **_fields(data, ('request_id',)))
+    if path.startswith('/device/legacy/'):
+        return receive(store, path[len('/device/legacy/'):], data)
     if path == '/device/turn/apply':
         args = _fields(data, ('request_id',))
         return _snapshot('applied', apply_turn(store, **args))
@@ -99,9 +123,12 @@ def _post(store, path, data, before_impression):
             return {**_snapshot('started', lot),
                     'sheets': [asdict(sheet) for sheet in list_lot_sheets(db, lot.lot_id)]}
         if path == '/turn':
-            return _turn_response(request_turn(db, **_fields(data, ('sheet_id', 'request_id'))))
+            args = _fields(data, ('sheet_id', 'request_id'))
+            require_not_mounted(db, args['sheet_id'], 'turn')
+            return _turn_response(request_turn(db, **args))
         if path == '/spoil':
             args = _fields(data, ('lot_id', 'sheet_id', 'reason'))
+            require_not_mounted(db, args['sheet_id'], 'spoil')
             return _snapshot('spoiled', spoil_sheet(db, **args, is_issued=lambda sheet: is_sheet_issued(db, sheet)))
         if path == '/spoil/replacement':
             args = _fields(data, ('original_sheet_id', 'replacement_sheet_id'))
@@ -125,6 +152,8 @@ def _get(store, path):
         if resource == 'turn':
             return _turn_response(lookup_turn(db, identifier))
         if resource == 'print':
+            if db.execute('SELECT 1 FROM legacy_press WHERE request_id = ?', (identifier,)).fetchone():
+                return legacy_lookup(db, identifier)
             return lookup_print(db, identifier)
         if resource == 'booklet':
             return _snapshot('issued', retrieve_booklet(db, identifier))
@@ -144,6 +173,8 @@ def dispatch(store, method, path, data=None, *, before_impression=None):
             raise Problem('route_not_found')
     except Problem as problem:
         result = problem.response()
+    if path.startswith('/device/legacy/') and isinstance(result, tuple):
+        return result
     if result['status'] == 'pending':
         return 202, result
     if result['status'] != 'rejected':
@@ -188,6 +219,106 @@ def serve(store, port=0, *, before_impression=None, before_reply=None):
         do_POST = _handle
 
     return ThreadingHTTPServer(('127.0.0.1', port), Handler)
+
+
+def _run_legacy_demo(folder, note):
+    rig = LegacyRig(str(Path(folder) / 'rig.sqlite'))
+    rig_server = serve_rig(rig)
+    rig_worker = Thread(target=rig_server.serve_forever)
+    rig_worker.start()
+    try:
+        rig_url = f'http://127.0.0.1:{rig_server.server_port}'
+        store = initialize_store(Path(folder) / 'legacy.sqlite', legacy_wire=rig_url)
+        load_demo(store)
+        with serve(store) as server:
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                rig.dispatch('POST', '/fixture/link', {'port': server.server_port})
+                note(f'http://127.0.0.1:{server.server_port}', store, rig)
+            finally:
+                server.shutdown()
+                worker.join()
+    finally:
+        rig_server.shutdown()
+        rig_worker.join()
+        rig.close()
+
+
+def _run_legacy_demo_standalone():
+    with TemporaryDirectory(prefix='printroom-legacy-demo-') as folder:
+        _run_legacy_demo(folder, _legacy_scenario)
+
+
+def _legacy_scenario(base, store, rig):
+    def call(path, code=200, **data):
+        body = pack(data).encode('utf-8') if data else None
+        request = Request(base + path, body, headers={'Content-Type': 'application/json'})
+        try:
+            with urlopen(request, timeout=10) as response:
+                return json.load(response)
+        except HTTPError as error:
+            answer = json.load(error)
+            if answer.get('status') == 'pending':
+                return answer
+            raise
+
+    def rig_call(path, **data):
+        status, answer = rig.dispatch('POST', path, data)
+        if status != 200:
+            raise RuntimeError(f'fixture rejected {path}: {answer}')
+        return answer
+
+    sheet = 'DEMO-S1'
+    mount = call('/legacy/mount', sheet_id=sheet)
+    clamp = mount['clamp_id']
+    rig_call('/fixture/hold', drop_reply=False)
+    waiting = call('/print', sheet_id=sheet, page_id='P2', request_id='DEMO-L2', clamp_id=clamp)
+    if waiting['status'] != 'pending':
+        raise RuntimeError('a parked instruction must not report printed')
+    rejected = call('/legacy/reconcile', settle_empty=True, request_id='DEMO-L2')
+    if rejected['status'] != 'pending':
+        raise RuntimeError('an instruction that can still print must not settle empty')
+    rig.dispatch('POST', '/fixture/deliver', {})
+    rig.dispatch('POST', '/fixture/finish', {})
+    done = call('/legacy/reconcile', request_id='DEMO-L2')
+    if done['status'] != 'printed' or done['physical_cell'] != 'R':
+        raise RuntimeError('the settled instruction must report the R landing')
+    reading = rig.dispatch('POST', '/fixture/reading', {'read_id': done['read_id']})[1]
+    if (reading['sheet_id'], reading['clamp_id'], reading['page_id']) != (sheet, clamp, 'P2'):
+        raise RuntimeError('the reading does not match the settled request')
+    left = call('/print', sheet_id=sheet, page_id='Q7', request_id='DEMO-L1', clamp_id=clamp)
+    rig.dispatch('POST', '/fixture/finish', {})
+    left = call('/legacy/reconcile', request_id='DEMO-L1')
+    if left['physical_cell'] != 'L':
+        raise RuntimeError('the left front slot must land at L')
+    released = call('/legacy/release', request_id='DEMO-L2')
+    if released['status'] != 'printed':
+        raise RuntimeError('a settled request must still read as printed after pickup')
+    call('/legacy/release', request_id='DEMO-L1')
+    turn = call('/turn', sheet_id=sheet, request_id='DEMO-T1')
+    call('/device/turn/apply', request_id='DEMO-T1')
+    call('/device/turn/report', request_id='DEMO-T1')
+    back = call('/print', sheet_id=sheet, page_id='A9', request_id='DEMO-L3')
+    booklet = call('/booklet', lot_id='DEMO-LOT', sheet_ids=[sheet])
+    sources = [page['impression_id'] for page in booklet['pages']]
+    expected_sources = [left['impression_id'], done['impression_id'], back['impression_id']]
+    paper = rig.dispatch('POST', '/fixture/paper', {'sheet_id': sheet})[1]['marks']
+    actual = [['Q7', 'L', 'front:0'], ['P2', 'R', 'front:1'], ['A9', 'R', 'back:0']]
+    got = [[page['page_id'], page['physical_cell'], page['paper_cell']] for page in booklet['pages']]
+    if (got != actual or sources != expected_sources
+            or sorted(mark['page_id'] for mark in paper) != ['P2', 'Q7']):
+        raise RuntimeError('legacy demo business assertions failed')
+    print('POINTWISE_SCENARIO ' + pack({
+        'case_id': 'legacy-demo', 'input': {'sheet_id': sheet, 'clamp_id': clamp},
+        'expected': actual, 'actual': got,
+        'downstream_expected': expected_sources, 'downstream_actual': sources,
+        'code_paths': ['feed/legacy.py', 'feed/legacy_rig.py', 'finish/booklets.py'],
+        'oracle': '旧压机只印正面两格 L/R；册页按 Q7、P2、A9 引用各自实印号，纸面只留两次旧机压印。',
+    }))
+    print(pack({'paper': paper, 'receipts': [left, done],
+                'booklet_pages': [{'page_id': page['page_id'], 'impression_id': page['impression_id']}
+                                  for page in booklet['pages']]}))
 
 
 def _run_demo():
@@ -248,13 +379,17 @@ def main():
     http = commands.add_parser('serve')
     http.add_argument('--db', required=True)
     http.add_argument('--port', type=int, default=8765)
+    http.add_argument('--rig-db', default=os.environ.get('PRINTROOM_LEGACY_RIG_DB'))
+    http.add_argument('--rig-url', default=os.environ.get('PRINTROOM_LEGACY_WIRE_URL'))
     args = parser.parse_args()
     if args.command == 'demo':
         _run_demo()
+        _run_legacy_demo_standalone()
     elif args.command == 'seed':
         print(pack(load_demo(initialize_store(args.db))))
     else:
-        with serve(initialize_store(args.db), args.port) as server:
+        store = initialize_store(args.db, legacy_db=args.rig_db, legacy_wire=args.rig_url)
+        with serve(store, args.port) as server:
             print(f'http://127.0.0.1:{server.server_port}', flush=True)
             try:
                 server.serve_forever()
